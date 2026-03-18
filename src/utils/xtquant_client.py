@@ -1,41 +1,65 @@
 """
 XTQuant客户端管理模块
 负责与迅投量化客户端的连接和数据获取
+支持 xqshare 远程代理（动态加载）
 """
 
+import os
 import logging
 import pandas as pd
 from typing import Optional, Dict, Any
 
+# 尝试导入 xqshare（远程代理）
+try:
+    from xqshare import XtQuantRemote
+    XQSHARE_AVAILABLE = True
+except ImportError:
+    XQSHARE_AVAILABLE = False
+
 logger = logging.getLogger(__name__)
 
 class XTQuantClient:
-    """XTQuant客户端管理器"""
-    
+    """XTQuant客户端管理器（支持 xqshare 远程代理）"""
+
     def __init__(self):
         self._connected = False
         self._xt = None
+        self._xqshare = None  # xqshare 实例
+        self._use_xqshare = False  # 是否使用 xqshare
         
     def connect(self) -> bool:
-        """连接到XTQuant"""
+        """连接到XTQuant（优先 xqshare，失败回退本地）"""
         try:
+            # 优先尝试 xqshare
+            if XQSHARE_AVAILABLE and os.environ.get("XQSHARE_REMOTE_HOST"):
+                try:
+                    self._xqshare = XtQuantRemote()
+                    self._xt = self._xqshare.xtdata
+                    self._use_xqshare = True
+                    if self._test_connection():
+                        self._connected = True
+                        logger.info("xqshare 远程连接成功")
+                        return True
+                except Exception as e:
+                    logger.warning(f"xqshare 失败: {e}，回退本地")
+                    self._xqshare = None
+                    self._use_xqshare = False
+
+            # 回退本地 xtquant
             import xtquant.xtdata as xt
             self._xt = xt
-            
-            # 尝试连接
             result = xt.connect()
             logger.info(f"XTQuant连接结果类型: {type(result)}")
-            
-            # 测试连接是否真正可用
+
             if self._test_connection():
                 self._connected = True
-                logger.info("XTQuant连接成功")
+                logger.info("本地 XTQuant 连接成功")
                 return True
             else:
                 self._connected = False
                 logger.warning("XTQuant连接测试失败")
                 return False
-                
+
         except Exception as e:
             logger.error(f"XTQuant连接失败: {e}")
             self._connected = False
@@ -224,13 +248,21 @@ class XTQuantClient:
     
     def disconnect(self):
         """断开连接"""
-        if self._xt:
+        if self._xqshare:
+            try:
+                self._xqshare.close()
+                logger.info("xqshare 连接已断开")
+            except:
+                pass
+        elif self._xt:
             try:
                 self._xt.disconnect()
                 logger.info("XTQuant连接已断开")
             except:
                 pass
         self._connected = False
+        self._xqshare = None
+        self._use_xqshare = False
 
 # 全局客户端实例
 xt_client = XTQuantClient() 

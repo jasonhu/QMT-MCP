@@ -3,13 +3,21 @@
 提供下单、撤单和持仓管理的MCP工具接口
 """
 
+import os
 import logging
 from datetime import datetime
 from typing import Optional
 from ..utils.xtquant_client import xt_client
 from ..config import config
 
-# 导入XTQuant交易相关模块
+# 尝试导入 xqshare
+try:
+    from xqshare import XtQuantRemote
+    XQSHARE_AVAILABLE = True
+except ImportError:
+    XQSHARE_AVAILABLE = False
+
+# 尝试导入本地 xtquant
 try:
     from xtquant.xttrader import XtQuantTrader
     from xtquant.xttype import StockAccount
@@ -17,30 +25,33 @@ try:
     XTQUANT_AVAILABLE = True
 except ImportError:
     XTQUANT_AVAILABLE = False
-    logger = logging.getLogger(__name__)
-    logger.warning("XTQuant交易模块未安装，将运行在模拟模式")
+
+if not XTQUANT_AVAILABLE and not XQSHARE_AVAILABLE:
+    logging.getLogger(__name__).warning("XTQuant/xqshare 均不可用，将运行在模拟模式")
 
 logger = logging.getLogger(__name__)
 
 class TradingTool:
     """交易执行工具"""
-    
+
     def __init__(self):
         self.trading_state = "NORMAL"
-        
+
         # 从配置文件加载参数
         self.max_order_value = config.trading.max_order_value
         self.max_position_value = config.trading.max_position_value
         self.min_order_quantity = config.trading.min_order_quantity
-        
+
         # XTQuant交易相关配置
         self.qmt_path = config.trading.qmt_path
         self.session_id = config.trading.session_id
         self.account_id = config.trading.account_id
-        
+
         # 交易器实例
         self.trader = None
         self.account = None
+        self._xqshare = None  # xqshare 实例
+        self._xtconstant = None  # 常量模块
         self._init_trader()
     
     def place_order(self, symbol: str, quantity: int, price: float, direction: str = "BUY") -> str:
@@ -177,14 +188,31 @@ class TradingTool:
     # 私有方法
     
     def _init_trader(self):
-        """初始化交易器"""
+        """初始化交易器（优先 xqshare）"""
+        import os
+        # 优先尝试 xqshare
+        if os.environ.get("XQSHARE_REMOTE_HOST"):
+            try:
+                from xqshare import XtQuantRemote
+                xq = XtQuantRemote()
+                self.trader = xq.create_trader(self.qmt_path)
+                self.account = xq.xttype.StockAccount(self.account_id)
+                self._xtconstant = xq.xtconstant
+                self._xqshare = xq  # 保存实例
+                logger.info("xqshare 交易器初始化完成")
+                return
+            except Exception as e:
+                logger.warning(f"xqshare 失败: {e}，回退本地")
+
+        # 回退本地 xtquant
         if not XTQUANT_AVAILABLE:
             logger.warning("XTQuant不可用，交易功能将在模拟模式运行")
             return
-        
+
         try:
             self.trader = XtQuantTrader(self.qmt_path, self.session_id)
             self.account = StockAccount(self.account_id)
+            self._xtconstant = xtconstant
             logger.info("XTQuant交易器初始化完成")
         except Exception as e:
             logger.error(f"XTQuant交易器初始化失败: {e}")
@@ -243,15 +271,15 @@ class TradingTool:
         
         try:
             # 转换方向
-            xt_direction = xtconstant.STOCK_BUY if direction == 'BUY' else xtconstant.STOCK_SELL
-            
+            xt_direction = self._xtconstant.STOCK_BUY if direction == 'BUY' else self._xtconstant.STOCK_SELL
+
             # 调用XTQuant下单接口
             order_id = self.trader.order_stock(
                 self.account,           # 账户
                 symbol,                 # 股票代码
                 xt_direction,          # 买卖方向
                 quantity,              # 数量
-                xtconstant.FIX_PRICE,  # 限价单
+                self._xtconstant.FIX_PRICE,  # 限价单
                 price,                 # 价格
                 "QuantMCP",            # 策略名
                 "Auto_Order"           # 备注
